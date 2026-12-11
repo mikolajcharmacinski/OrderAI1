@@ -226,15 +226,236 @@ def generate_orders() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-@st.cache_data
-def get_filtered_orders(start_date: date, end_date: date) -> pd.DataFrame:
+ALLOWED_STATUSES = [
+    "Zrealizowane",
+    "W drodze",
+    "Zagrożone opóźnieniem",
+    "Opóźnione",
+    "Oczekujące",
+]
+
+ORDER_COLUMNS = [
+    "Numer zamówienia",
+    "Klient",
+    "Trasa",
+    "Przewoźnik",
+    "Status",
+    "Data zamówienia",
+    "Termin dostawy",
+    "Data dostawy",
+    "Terminowo",
+    "Ryzyko AI (%)",
+    "Rodzaj ładunku",
+    "Waga (kg)",
+    "Wartość (PLN)",
+]
+
+REQUIRED_IMPORT_COLUMNS = [
+    "Numer zamówienia",
+    "Klient",
+    "Trasa",
+    "Przewoźnik",
+    "Status",
+    "Data zamówienia",
+    "Termin dostawy",
+    "Waga (kg)",
+    "Wartość (PLN)",
+]
+
+OPTIONAL_IMPORT_COLUMNS = [
+    "Data dostawy",
+    "Terminowo",
+    "Ryzyko AI (%)",
+    "Rodzaj ładunku",
+]
+
+
+def normalize_column_name(value: str) -> str:
+    import re
+
+    normalized = str(value).strip().lower()
+    normalized = normalized.replace("ł", "l").replace("ń", "n").replace("ś", "s")
+    normalized = normalized.replace("ź", "z").replace("ż", "z").replace("ą", "a")
+    normalized = normalized.replace("ę", "e").replace("ć", "c").replace("ó", "o")
+    normalized = normalized.replace("ł", "l")
+    normalized = re.sub(r"[^a-z0-9]+", "", normalized)
+    return normalized
+
+
+def suggest_column_mapping(source_columns: list[str]) -> dict[str, str | None]:
+    aliases = {
+        "Numer zamówienia": ["numerzamowienia", "nrzamowienia", "orderid", "ordernumber", "numer"],
+        "Klient": ["klient", "customer", "nazwa klienta", "nazwa firmy"],
+        "Trasa": ["trasa", "route", "trasa dostawy"],
+        "Przewoźnik": ["przewoznik", "carrier", "firma przewoznika"],
+        "Status": ["status", "statuszamowienia", "stan"],
+        "Data zamówienia": ["datazamowienia", "datarozpoczecia", "orderdate"],
+        "Termin dostawy": ["termindostawy", "dataterminudostawy", "deadline", "deliverydeadline"],
+        "Data dostawy": ["datadostawy", "deliverydate", "datarealizacji"],
+        "Terminowo": ["terminowo", "ontime", "dostawterminowa"],
+        "Ryzyko AI (%)": ["ryzykoaiprocent", "ryzyko", "risk", "riskpercent"],
+        "Rodzaj ładunku": ["rodzajladunku", "ladunek", "cargotype", "typ ladunku"],
+        "Waga (kg)": ["wagakg", "waga", "weight", "weightkg"],
+        "Wartość (PLN)": ["wartoscpln", "wartosc", "value", "valuepln", "kwota"],
+    }
+
+    mapping = {}
+    normalized_sources = {normalize_column_name(col): col for col in source_columns}
+    for target in ORDER_COLUMNS:
+        candidates = aliases[target] + [normalize_column_name(target)]
+        candidates = [normalize_column_name(candidate) for candidate in candidates]
+        match = next((normalized_sources[candidate] for candidate in candidates if candidate in normalized_sources), None)
+        mapping[target] = match
+    return mapping
+
+
+def parse_boolean(value) -> bool | None:
+    if pd.isna(value):
+        return None
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"true", "tak", "t", "1", "yes", "prawda"}:
+        return True
+    if normalized in {"false", "nie", "n", "0", "no"}:
+        return False
+    return None
+
+
+def parse_imported_number(value) -> float:
+    if pd.isna(value):
+        return float("nan")
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = (
+        str(value).strip()
+        .replace("\u00a0", "")
+        .replace(" ", "")
+        .replace("PLN", "")
+        .replace("zł", "")
+        .replace("%", "")
+    )
+    if "," in cleaned and "." not in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    elif "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return float("nan")
+
+
+def validate_import(mapped: pd.DataFrame, existing_orders: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    errors = []
+    validated = mapped.copy()
+
+    for column in REQUIRED_IMPORT_COLUMNS:
+        missing = validated[column].isna() | validated[column].astype(str).str.strip().eq("")
+        for row_number in validated.index[missing].tolist():
+            errors.append(f"Wiersz {row_number + 2}: pole wymagane „{column}” jest puste.")
+
+    status_invalid = ~validated["Status"].isin(ALLOWED_STATUSES)
+    for row_number in validated.index[status_invalid].tolist():
+        value = validated.loc[row_number, "Status"]
+        errors.append(f"Wiersz {row_number + 2}: nieprawidłowy status „{value}”.")
+
+    for column in ["Data zamówienia", "Termin dostawy", "Data dostawy"]:
+        if column not in validated:
+            continue
+        source = validated[column]
+        parsed = pd.to_datetime(source, errors="coerce", dayfirst=True)
+        if column == "Data dostawy":
+            parsed_mask = source.notna() & parsed.isna()
+        else:
+            parsed_mask = parsed.isna()
+        for row_number in parsed.index[parsed_mask].tolist():
+            errors.append(f"Wiersz {row_number + 2}: nieprawidłowa data w kolumnie „{column}”.")
+        validated[column] = parsed
+
+    weight = validated["Waga (kg)"].map(parse_imported_number)
+    weight_invalid = weight.isna() | (weight < 0)
+    for row_number in weight.index[weight_invalid].tolist():
+        errors.append(f"Wiersz {row_number + 2}: „Waga (kg)” musi być liczbą nieujemną.")
+    validated["Waga (kg)"] = weight
+
+    value = validated["Wartość (PLN)"].map(parse_imported_number)
+    value_invalid = value.isna() | (value < 0)
+    for row_number in value.index[value_invalid].tolist():
+        errors.append(f"Wiersz {row_number + 2}: „Wartość (PLN)” musi być liczbą nieujemną.")
+    validated["Wartość (PLN)"] = value
+
+    risk = validated["Ryzyko AI (%)"].map(parse_imported_number)
+    risk_invalid = risk.notna() & ((risk < 0) | (risk > 100))
+    for row_number in risk.index[risk_invalid].tolist():
+        errors.append(f"Wiersz {row_number + 2}: „Ryzyko AI (%)” musi mieścić się w zakresie 0–100.")
+    risk = risk.where(risk.notna(), 0).clip(0, 100)
+    validated["Ryzyko AI (%)"] = risk.round().astype("Int64")
+
+    validated["Numer zamówienia"] = validated["Numer zamówienia"].astype("string").str.strip()
+    duplicated_in_file = validated["Numer zamówienia"].duplicated(keep=False)
+    for row_number in validated.index[duplicated_in_file].tolist():
+        order_number = validated.loc[row_number, "Numer zamówienia"]
+        errors.append(f"Wiersz {row_number + 2}: duplikat numeru zamówienia „{order_number}”.")
+
+    existing_numbers = set(existing_orders["Numer zamówienia"].dropna().astype(str).str.strip())
+    duplicated_existing = validated["Numer zamówienia"].astype(str).isin(existing_numbers)
+    for row_number in validated.index[duplicated_existing].tolist():
+        order_number = validated.loc[row_number, "Numer zamówienia"]
+        errors.append(f"Wiersz {row_number + 2}: numer zamówienia „{order_number}” już istnieje.")
+
+    if "Data dostawy" in validated:
+        validated["Data dostawy"] = validated["Data dostawy"].where(validated["Data dostawy"].notna(), pd.NaT)
+    else:
+        validated["Data dostawy"] = pd.NaT
+
+    if "Terminowo" in validated:
+        validated["Terminowo"] = validated["Terminowo"].map(parse_boolean)
+    else:
+        validated["Terminowo"] = pd.Series(pd.NA, index=validated.index, dtype="boolean")
+    auto_terminowo = validated["Terminowo"].isna()
+    validated.loc[auto_terminowo, "Terminowo"] = (
+        validated.loc[auto_terminowo, "Data dostawy"].notna()
+        & (
+            validated.loc[auto_terminowo, "Data dostawy"]
+            <= validated.loc[auto_terminowo, "Termin dostawy"]
+        )
+    )
+    validated["Terminowo"] = validated["Terminowo"].fillna(False).astype(bool)
+
+    for column in ["Klient", "Trasa", "Przewoźnik", "Rodzaj ładunku"]:
+        if column not in validated:
+            continue
+        validated[column] = validated[column].fillna("").astype(str).str.strip()
+    validated["Rodzaj ładunku"] = validated["Rodzaj ładunku"].replace("", "Nie określono")
+    validated["Status"] = validated["Status"].fillna("").astype(str).str.strip()
+
+    return validated[ORDER_COLUMNS].copy(), errors
+
+
+def get_filtered_orders(start_date: date, end_date: date, imported_orders: pd.DataFrame) -> pd.DataFrame:
     df = generate_orders()
+    if imported_orders is not None and not imported_orders.empty:
+        df = pd.concat([df, imported_orders], ignore_index=True)
+
+    df["Data zamówienia"] = pd.to_datetime(
+        df["Data zamówienia"],
+        errors="coerce",
+        dayfirst=True,
+    )
     mask = (
-        (df["Data zamówienia"].dt.date >= start_date)
+        df["Data zamówienia"].notna()
+        & (df["Data zamówienia"].dt.date >= start_date)
         & (df["Data zamówienia"].dt.date <= end_date)
     )
     return df.loc[mask].copy()
 
+
+if "imported_orders" not in st.session_state:
+    st.session_state.imported_orders = pd.DataFrame(columns=ORDER_COLUMNS)
+if "import_preview" not in st.session_state:
+    st.session_state.import_preview = None
+if "order_import_reset_counter" not in st.session_state:
+    st.session_state.order_import_reset_counter = 0
 
 orders = generate_orders()
 
@@ -279,7 +500,11 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-filtered = get_filtered_orders(start_date, end_date)
+filtered = get_filtered_orders(
+    start_date,
+    end_date,
+    st.session_state.imported_orders,
+)
 
 
 def section_title(title: str):
@@ -426,6 +651,154 @@ elif page == "Lista zamówień":
     )
 
     display_kpis(filtered)
+    st.write("")
+
+    with st.expander("Import zamówień z pliku CSV lub XLSX", expanded=False):
+        reset_counter = st.session_state.order_import_reset_counter
+        uploaded_file = st.file_uploader(
+            "Wybierz plik",
+            type=["csv", "xlsx"],
+            key=f"order_import_file_{reset_counter}",
+            help="Obsługiwane formaty: CSV oraz Excel XLSX.",
+        )
+
+        raw_import = None
+        source_columns = []
+
+        if uploaded_file is not None:
+            try:
+                if uploaded_file.name.lower().endswith(".csv"):
+                    sample = uploaded_file.read(4096)
+                    uploaded_file.seek(0)
+                    sample_text = sample.decode("utf-8-sig", errors="replace")
+                    separator = ";"
+                    for candidate in [";", ",", "\t"]:
+                        if candidate in sample_text:
+                            separator = candidate
+                            break
+                    uploaded_file.seek(0)
+                    raw_import = pd.read_csv(
+                        uploaded_file,
+                        sep=separator,
+                        encoding="utf-8-sig",
+                    )
+                else:
+                    excel_file = pd.ExcelFile(uploaded_file, engine="openpyxl")
+                    if len(excel_file.sheet_names) == 1:
+                        sheet_name = excel_file.sheet_names[0]
+                    else:
+                        sheet_name = st.selectbox("Arkusz Excel", excel_file.sheet_names)
+                    raw_import = pd.read_excel(
+                        uploaded_file,
+                        sheet_name=sheet_name,
+                        engine="openpyxl",
+                    )
+
+                raw_import = raw_import.dropna(how="all").copy()
+                source_columns = [str(column) for column in raw_import.columns]
+                st.caption(f"Wczytano {len(raw_import)} wierszy z {len(source_columns)} kolumn.")
+            except Exception as error:
+                st.error(f"Nie udało się odczytać pliku: {error}")
+
+        if raw_import is not None:
+            if raw_import.empty:
+                st.warning("Plik nie zawiera żadnych danych do importu.")
+            else:
+                suggested_mapping = suggest_column_mapping(source_columns)
+                st.markdown('<div class="section-title">Dopasowanie kolumn</div>', unsafe_allow_html=True)
+
+                mapping = {}
+                mapping_columns = st.columns(2)
+                for index, target in enumerate(ORDER_COLUMNS):
+                    options = ["<pomij>"] + source_columns
+                    default = suggested_mapping.get(target)
+                    default_index = options.index(default) if default in options else 0
+                    with mapping_columns[index % 2]:
+                        mapping[target] = st.selectbox(
+                            target,
+                            options,
+                            index=default_index,
+                            key=f"mapping_{reset_counter}_{uploaded_file.name}_{index}",
+                        )
+
+                mapped = pd.DataFrame(index=raw_import.index)
+                for target in ORDER_COLUMNS:
+                    source = mapping[target]
+                    if source == "<pomij>":
+                        mapped[target] = pd.NA
+                    else:
+                        mapped[target] = raw_import[source].copy()
+
+                missing_required = [column for column in REQUIRED_IMPORT_COLUMNS if mapping[column] == "<pomij>"]
+                if missing_required:
+                    st.error(
+                        "Nie można zatwierdzić importu. Nie dopasowano wymaganych kolumn: "
+                        + ", ".join(missing_required)
+                        + "."
+                    )
+
+                combined_existing = pd.concat(
+                    [
+                        generate_orders(),
+                        st.session_state.imported_orders,
+                    ],
+                    ignore_index=True,
+                )
+                preview, errors = validate_import(mapped, combined_existing)
+                st.session_state.import_preview = preview
+
+                section_title("Podgląd danych")
+                st.dataframe(preview, use_container_width=True, hide_index=True)
+
+                if errors:
+                    st.error(f"Import zawiera błędy krytyczne ({len(errors)}).")
+                    with st.expander("Lista błędów", expanded=False):
+                        for error in errors:
+                            st.write(f"- {error}")
+                else:
+                    st.success("Dane przechodzą walidację i mogą zostać zaimportowane.")
+
+                action_cancel, action_confirm = st.columns(2)
+                with action_cancel:
+                    if st.button("Anuluj import", key="cancel_order_import"):
+                        st.session_state.import_preview = None
+                        st.session_state.order_import_reset_counter += 1
+                        st.rerun()
+                with action_confirm:
+                    can_confirm = not missing_required and not errors
+                    if st.button(
+                        "Zatwierdź import",
+                        key="confirm_order_import",
+                        disabled=not can_confirm,
+                    ):
+                        imported = preview.copy()
+                        unique_new = ~imported["Numer zamówienia"].isin(
+                            st.session_state.imported_orders["Numer zamówienia"].dropna()
+                            if not st.session_state.imported_orders.empty
+                            else []
+                        )
+                        imported = imported.loc[unique_new].copy()
+
+                        st.session_state.imported_orders = pd.concat(
+                            [st.session_state.imported_orders, imported],
+                            ignore_index=True,
+                        )
+                        st.session_state.import_preview = None
+                        st.session_state.order_import_reset_counter += 1
+                        st.success(f"Zaimportowano {len(imported)} nowych zamówień.")
+                        st.rerun()
+
+        if not st.session_state.imported_orders.empty:
+            st.caption(
+                f"Zaimportowane dane w bieżącej sesji: "
+                f"{len(st.session_state.imported_orders)} zamówień."
+            )
+            if st.button("Usuń importowane dane z sesji", key="clear_order_import"):
+                st.session_state.imported_orders = pd.DataFrame(columns=ORDER_COLUMNS)
+                st.session_state.import_preview = None
+                st.session_state.order_import_reset_counter += 1
+                st.rerun()
+
     st.write("")
 
     f1, f2, f3 = st.columns([2, 2, 2])
